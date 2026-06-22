@@ -26,7 +26,11 @@ defmodule SymphonyElixirWeb.DashboardLive do
   @impl true
   def handle_info(:runtime_tick, socket) do
     schedule_runtime_tick()
-    {:noreply, assign(socket, :now, DateTime.utc_now())}
+
+    {:noreply,
+     socket
+     |> assign(:payload, maybe_reload_recovering_payload(socket.assigns.payload))
+     |> assign(:now, DateTime.utc_now())}
   end
 
   @impl true
@@ -58,15 +62,25 @@ defmodule SymphonyElixirWeb.DashboardLive do
           <div class="status-stack">
             <span class="status-badge status-badge-live">
               <span class="status-badge-dot"></span>
-              Live
+              Live stream
             </span>
             <span class="status-badge status-badge-offline">
               <span class="status-badge-dot"></span>
-              Offline
+              Stream reconnecting
             </span>
           </div>
         </div>
       </header>
+
+      <section class="recovery-card stream-recovery-card" role="status" aria-live="polite">
+        <div>
+          <h2 class="recovery-title">Session stream reconnecting</h2>
+          <p class="recovery-copy">
+            Live updates are paused while the browser reconnects. Backend snapshot polling continues, and issue links and copy controls remain available.
+          </p>
+        </div>
+        <span class="state-badge state-badge-warning">Recovering</span>
+      </section>
 
       <%= if @payload[:error] do %>
         <section class="error-card">
@@ -75,6 +89,9 @@ defmodule SymphonyElixirWeb.DashboardLive do
           </h2>
           <p class="error-copy">
             <strong><%= @payload.error.code %>:</strong> <%= @payload.error.message %>
+          </p>
+          <p class="error-copy">
+            Leave the dashboard open while it retries the backend snapshot. If live updates reconnect first, the current session controls and JSON links can still be used.
           </p>
         </section>
       <% else %>
@@ -112,6 +129,21 @@ defmodule SymphonyElixirWeb.DashboardLive do
           </article>
         </section>
 
+        <section class="section-card snapshot-status-card" role="status" aria-live="polite">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">Snapshot polling</h2>
+              <p class="section-copy"><%= polling_status_text(@payload.polling) %></p>
+            </div>
+            <span class={polling_badge_class(@payload.polling)}>
+              <%= polling_badge_text(@payload.polling) %>
+            </span>
+          </div>
+          <p class="snapshot-guidance">
+            If the live session stream slows or reconnects, the dashboard falls back to backend snapshots until live updates resume.
+          </p>
+        </section>
+
         <section class="section-card">
           <div class="section-header">
             <div>
@@ -132,7 +164,10 @@ defmodule SymphonyElixirWeb.DashboardLive do
           </div>
 
           <%= if @payload.running == [] do %>
-            <p class="empty-state">No active sessions.</p>
+            <.empty_state
+              title="No active agent threads yet"
+              copy="The backend snapshot may still be warming up. Leave the page open; live updates or the next snapshot poll will add active task sessions here."
+            />
           <% else %>
             <div class="table-wrap">
               <table class="data-table data-table-running">
@@ -221,7 +256,10 @@ defmodule SymphonyElixirWeb.DashboardLive do
           </div>
 
           <%= if @payload.blocked == [] do %>
-            <p class="empty-state">No blocked sessions.</p>
+            <.empty_state
+              title="No blocked subagents yet"
+              copy="Requests for approval or operator input can appear after the next backend snapshot. Existing session controls remain available while this list catches up."
+            />
           <% else %>
             <div class="table-wrap">
               <table class="data-table" style="min-width: 760px;">
@@ -295,7 +333,10 @@ defmodule SymphonyElixirWeb.DashboardLive do
           </div>
 
           <%= if @payload.retrying == [] do %>
-            <p class="empty-state">No issues are currently backing off.</p>
+            <.empty_state
+              title="No tasks are backing off"
+              copy="Interrupted or failed tasks can appear here after the backend snapshot poll records their retry window."
+            />
           <% else %>
             <div class="table-wrap">
               <table class="data-table" style="min-width: 680px;">
@@ -332,6 +373,10 @@ defmodule SymphonyElixirWeb.DashboardLive do
   defp load_payload do
     Presenter.state_payload(orchestrator(), snapshot_timeout_ms())
   end
+
+  defp maybe_reload_recovering_payload(%{error: _error}), do: load_payload()
+  defp maybe_reload_recovering_payload(%{polling: %{checking?: true}}), do: load_payload()
+  defp maybe_reload_recovering_payload(payload), do: payload
 
   defp orchestrator do
     Endpoint.config(:orchestrator) || SymphonyElixir.Orchestrator
@@ -376,6 +421,18 @@ defmodule SymphonyElixirWeb.DashboardLive do
   end
 
   defp external_issue_url(_url), do: nil
+
+  attr(:title, :string, required: true)
+  attr(:copy, :string, required: true)
+
+  defp empty_state(assigns) do
+    ~H"""
+    <div class="empty-state" role="status">
+      <p class="empty-state-title"><%= @title %></p>
+      <p class="empty-state-copy"><%= @copy %></p>
+    </div>
+    """
+  end
 
   defp completed_runtime_seconds(payload) do
     payload.codex_totals.seconds_running || 0
@@ -434,6 +491,40 @@ defmodule SymphonyElixirWeb.DashboardLive do
       String.contains?(normalized, ["blocked", "error", "failed"]) -> "#{base} state-badge-danger"
       String.contains?(normalized, ["todo", "queued", "pending", "retry"]) -> "#{base} state-badge-warning"
       true -> base
+    end
+  end
+
+  defp polling_status_text(%{checking?: true}) do
+    "Checking the backend snapshot now. Live stream updates may arrive first."
+  end
+
+  defp polling_status_text(%{next_poll_in_ms: next_poll_in_ms})
+       when is_integer(next_poll_in_ms) do
+    "Next backend snapshot check in #{format_polling_duration(next_poll_in_ms)}."
+  end
+
+  defp polling_status_text(%{poll_interval_ms: poll_interval_ms}) when is_integer(poll_interval_ms) do
+    "Backend snapshot polling is available every #{format_polling_duration(poll_interval_ms)}."
+  end
+
+  defp polling_status_text(_polling) do
+    "Backend snapshot polling is standing by while the live session stream is active."
+  end
+
+  defp polling_badge_text(%{checking?: true}), do: "Checking"
+  defp polling_badge_text(_polling), do: "Fallback ready"
+
+  defp polling_badge_class(%{checking?: true}), do: "state-badge state-badge-warning"
+  defp polling_badge_class(_polling), do: "state-badge state-badge-active"
+
+  defp format_polling_duration(milliseconds) when is_integer(milliseconds) do
+    seconds = milliseconds |> max(0) |> div(1_000)
+
+    cond do
+      seconds < 1 -> "under 1s"
+      seconds == 1 -> "1s"
+      seconds < 60 -> "#{seconds}s"
+      true -> "#{div(seconds, 60)}m #{rem(seconds, 60)}s"
     end
   end
 
