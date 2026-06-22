@@ -22,7 +22,8 @@ defmodule SymphonyElixirWeb.Presenter do
           retrying: Enum.map(snapshot.retrying, &retry_entry_payload/1),
           blocked: Enum.map(Map.get(snapshot, :blocked, []), &blocked_entry_payload/1),
           codex_totals: snapshot.codex_totals,
-          rate_limits: snapshot.rate_limits
+          rate_limits: snapshot.rate_limits,
+          polling: polling_payload(Map.get(snapshot, :polling))
         }
 
       :timeout ->
@@ -193,6 +194,25 @@ defmodule SymphonyElixirWeb.Presenter do
       last_event_at: iso8601(blocked.last_codex_timestamp)
     }
   end
+
+  defp polling_payload(polling) when is_map(polling) do
+    %{
+      checking?: Map.get(polling, :checking?) == true,
+      next_poll_in_ms: non_negative_integer_or_nil(Map.get(polling, :next_poll_in_ms)),
+      poll_interval_ms: non_negative_integer_or_nil(Map.get(polling, :poll_interval_ms))
+    }
+  end
+
+  defp polling_payload(_polling) do
+    %{
+      checking?: false,
+      next_poll_in_ms: nil,
+      poll_interval_ms: nil
+    }
+  end
+
+  defp non_negative_integer_or_nil(value) when is_integer(value), do: max(value, 0)
+  defp non_negative_integer_or_nil(_value), do: nil
 
   defp workspace_path(issue_identifier, running, retry, blocked) do
     (running && Map.get(running, :workspace_path)) ||

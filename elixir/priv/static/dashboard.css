@@ -141,7 +141,8 @@ pre,
 .hero-card,
 .section-card,
 .metric-card,
-.error-card {
+.error-card,
+.recovery-card {
   background: var(--card);
   border: 1px solid rgba(217, 217, 227, 0.82);
   box-shadow: var(--shadow-sm);
@@ -233,6 +234,35 @@ pre,
 
 [data-phx-main].phx-connected .status-badge-offline {
   display: none;
+}
+
+.recovery-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  border-radius: 24px;
+  padding: 1.05rem 1.15rem;
+  background: linear-gradient(180deg, #fffaf0 0%, #fff7e8 100%);
+  border-color: #f1d8a6;
+}
+
+[data-phx-main].phx-connected .stream-recovery-card {
+  display: none;
+}
+
+.recovery-title {
+  margin: 0;
+  color: #6f4700;
+  font-size: 1.05rem;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+.recovery-copy {
+  margin: 0.4rem 0 0;
+  color: #8a5a00;
+  font-size: 0.94rem;
 }
 
 .metric-grid {
@@ -417,6 +447,21 @@ pre,
 
 .empty-state {
   margin: 1rem 0 0;
+  padding: 1rem;
+  border: 1px dashed var(--line-strong);
+  border-radius: 18px;
+  background: #fbfbfc;
+  color: var(--muted);
+}
+
+.empty-state-title {
+  margin: 0;
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.empty-state-copy {
+  margin: 0.35rem 0 0;
   color: var(--muted);
 }
 
@@ -464,8 +509,13 @@ pre,
 
   .section-card,
   .hero-card,
+  .recovery-card,
   .error-card {
     border-radius: 20px;
     padding: 1rem;
+  }
+
+  .recovery-card {
+    display: grid;
   }
 }

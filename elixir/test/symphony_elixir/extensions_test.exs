@@ -394,7 +394,12 @@ defmodule SymphonyElixir.ExtensionsTest do
                "total_tokens" => 12,
                "seconds_running" => 42.5
              },
-             "rate_limits" => %{"primary" => %{"remaining" => 11}}
+             "rate_limits" => %{"primary" => %{"remaining" => 11}},
+             "polling" => %{
+               "checking?" => false,
+               "next_poll_in_ms" => 2_000,
+               "poll_interval_ms" => 30_000
+             }
            }
 
     conn = get(build_conn(), "/api/v1/MT-HTTP")
@@ -542,6 +547,8 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert dashboard_css =~ ".status-badge-live"
     assert dashboard_css =~ "[data-phx-main].phx-connected .status-badge-live"
     assert dashboard_css =~ "[data-phx-main].phx-connected .status-badge-offline"
+    assert dashboard_css =~ "[data-phx-main].phx-connected .stream-recovery-card"
+    assert dashboard_css =~ ".empty-state-title"
     assert dashboard_css =~ "text-decoration-thickness: 1px"
 
     favicon_conn = get(build_conn(), "/favicon.png")
@@ -590,10 +597,13 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert html =~ "rendered"
     assert html =~ "turn blocked: waiting for user input"
     assert html =~ "Runtime"
-    assert html =~ "Live"
-    assert html =~ "Offline"
+    assert html =~ "Live stream"
+    assert html =~ "Stream reconnecting"
     assert html =~ "Copy ID"
     assert html =~ "Codex update"
+    assert html =~ "Snapshot polling"
+    assert html =~ "Next backend snapshot check in 2s."
+    assert html =~ "Fallback ready"
     refute html =~ "data-runtime-clock="
     refute html =~ "setInterval(refreshRuntimeClocks"
     refute html =~ "Refresh now"
@@ -645,6 +655,36 @@ defmodule SymphonyElixir.ExtensionsTest do
     refute render(view) =~ "javascript:alert"
   end
 
+  test "dashboard liveview explains warm-up empty states and stream recovery guidance" do
+    orchestrator_name = Module.concat(__MODULE__, :EmptyDashboardOrchestrator)
+
+    {:ok, _pid} =
+      StaticOrchestrator.start_link(
+        name: orchestrator_name,
+        snapshot: %{
+          running: [],
+          retrying: [],
+          blocked: [],
+          codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+          rate_limits: nil,
+          polling: %{checking?: true, next_poll_in_ms: nil, poll_interval_ms: 30_000}
+        }
+      )
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    {:ok, _view, html} = live(build_conn(), "/")
+    assert html =~ "Session stream reconnecting"
+    assert html =~ "Backend snapshot polling continues"
+    assert html =~ "Snapshot polling"
+    assert html =~ "Checking the backend snapshot now"
+    assert html =~ "Checking"
+    assert html =~ "No active agent threads yet"
+    assert html =~ "No blocked subagents yet"
+    assert html =~ "No tasks are backing off"
+    assert html =~ "Existing session controls remain available"
+  end
+
   test "dashboard liveview renders an unavailable state without crashing" do
     start_test_endpoint(
       orchestrator: Module.concat(__MODULE__, :MissingDashboardOrchestrator),
@@ -654,6 +694,7 @@ defmodule SymphonyElixir.ExtensionsTest do
     {:ok, _view, html} = live(build_conn(), "/")
     assert html =~ "Snapshot unavailable"
     assert html =~ "snapshot_unavailable"
+    assert html =~ "Leave the dashboard open while it retries the backend snapshot"
   end
 
   test "http server serves embedded assets, accepts form posts, and rejects invalid hosts" do
@@ -783,7 +824,8 @@ defmodule SymphonyElixir.ExtensionsTest do
         }
       ],
       codex_totals: %{input_tokens: 4, output_tokens: 8, total_tokens: 12, seconds_running: 42.5},
-      rate_limits: %{"primary" => %{"remaining" => 11}}
+      rate_limits: %{"primary" => %{"remaining" => 11}},
+      polling: %{checking?: false, next_poll_in_ms: 2_000, poll_interval_ms: 30_000}
     }
   end
 
