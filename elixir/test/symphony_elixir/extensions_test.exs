@@ -645,6 +645,107 @@ defmodule SymphonyElixir.ExtensionsTest do
     refute render(view) =~ "javascript:alert"
   end
 
+  test "dashboard liveview remounts display state after an interrupted connection" do
+    orchestrator_name = Module.concat(__MODULE__, :DashboardReconnectOrchestrator)
+    snapshot = static_snapshot()
+
+    {:ok, orchestrator_pid} =
+      StaticOrchestrator.start_link(
+        name: orchestrator_name,
+        snapshot: snapshot,
+        refresh: %{
+          queued: true,
+          coalesced: false,
+          requested_at: DateTime.utc_now(),
+          operations: ["poll"]
+        }
+      )
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    {:ok, view, html} = live(build_conn(), "/")
+    assert html =~ "MT-HTTP"
+    assert render(view) =~ "thread-http"
+
+    Process.flag(:trap_exit, true)
+    Process.unlink(view.pid)
+    monitor_ref = Process.monitor(view.pid)
+    Process.exit(view.pid, :shutdown)
+    assert_receive {:DOWN, ^monitor_ref, :process, _pid, :shutdown}
+
+    reconnected_snapshot =
+      put_in(snapshot.running, [
+        %{
+          issue_id: "issue-reconnected",
+          identifier: "MT-RECONNECTED",
+          issue_url: "https://example.org/issues/MT-RECONNECTED",
+          state: "In Progress",
+          session_id: "thread-reconnected",
+          turn_count: 2,
+          last_codex_event: :notification,
+          last_codex_message: %{
+            event: :notification,
+            message: %{
+              payload: %{
+                "method" => "codex/event/agent_message_delta",
+                "params" => %{"delta" => "display state resumed"}
+              }
+            }
+          },
+          last_codex_timestamp: DateTime.utc_now(),
+          codex_input_tokens: 21,
+          codex_output_tokens: 34,
+          codex_total_tokens: 55,
+          started_at: DateTime.utc_now()
+        }
+      ])
+
+    :sys.replace_state(orchestrator_pid, fn state ->
+      Keyword.put(state, :snapshot, reconnected_snapshot)
+    end)
+
+    {:ok, reconnected_view, reconnected_html} = live(build_conn(), "/")
+    assert reconnected_html =~ "MT-RECONNECTED"
+    assert reconnected_html =~ "thread-reconnected"
+
+    updated_snapshot =
+      put_in(reconnected_snapshot.running, [
+        %{
+          issue_id: "issue-reconnected",
+          identifier: "MT-RECONNECTED",
+          issue_url: "https://example.org/issues/MT-RECONNECTED",
+          state: "In Progress",
+          session_id: "thread-reconnected",
+          turn_count: 3,
+          last_codex_event: :notification,
+          last_codex_message: %{
+            event: :notification,
+            message: %{
+              payload: %{
+                "method" => "codex/event/agent_message_content_delta",
+                "params" => %{"msg" => %{"content" => "display state updated after reconnect"}}
+              }
+            }
+          },
+          last_codex_timestamp: DateTime.utc_now(),
+          codex_input_tokens: 34,
+          codex_output_tokens: 55,
+          codex_total_tokens: 89,
+          started_at: DateTime.utc_now()
+        }
+      ])
+
+    :sys.replace_state(orchestrator_pid, fn state ->
+      Keyword.put(state, :snapshot, updated_snapshot)
+    end)
+
+    StatusDashboard.notify_update()
+
+    assert_eventually(fn ->
+      render(reconnected_view) =~ "agent message content streaming: display state updated after reconnect"
+    end)
+  end
+
   test "dashboard liveview renders an unavailable state without crashing" do
     start_test_endpoint(
       orchestrator: Module.concat(__MODULE__, :MissingDashboardOrchestrator),

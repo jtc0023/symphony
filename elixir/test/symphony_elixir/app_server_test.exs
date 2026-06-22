@@ -183,6 +183,246 @@ defmodule SymphonyElixir.AppServerTest do
     end
   end
 
+  test "app server resumes turns in one session and switches threads for a new session" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-app-server-session-lifecycle-#{System.unique_integer([:positive])}"
+      )
+
+    previous_trace = System.get_env("SYMP_TEST_CODEX_LIFECYCLE_TRACE")
+    previous_thread = System.get_env("SYMP_TEST_CODEX_THREAD_ID")
+
+    on_exit(fn ->
+      restore_env("SYMP_TEST_CODEX_LIFECYCLE_TRACE", previous_trace)
+      restore_env("SYMP_TEST_CODEX_THREAD_ID", previous_thread)
+    end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-LIFE")
+      codex_binary = Path.join(test_root, "fake-codex")
+      trace_file = Path.join(test_root, "codex-lifecycle.trace")
+
+      File.mkdir_p!(workspace)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      trace_file="${SYMP_TEST_CODEX_LIFECYCLE_TRACE:-/tmp/codex-lifecycle.trace}"
+      thread_id="${SYMP_TEST_CODEX_THREAD_ID:-thread-default}"
+      count=0
+      printf 'RUN:%s\\n' "$thread_id" >> "$trace_file"
+
+      while IFS= read -r line; do
+        count=$((count + 1))
+        printf 'JSON:%s\\n' "$line" >> "$trace_file"
+
+        case "$count" in
+          1)
+            printf '%s\\n' '{"id":1,"result":{}}'
+            ;;
+          2)
+            ;;
+          3)
+            printf '{"id":2,"result":{"thread":{"id":"%s"}}}\\n' "$thread_id"
+            ;;
+          4)
+            printf '{"id":3,"result":{"turn":{"id":"%s-turn-1"}}}\\n' "$thread_id"
+            printf '%s\\n' '{"method":"turn/completed"}'
+            ;;
+          5)
+            printf '{"id":3,"result":{"turn":{"id":"%s-turn-2"}}}\\n' "$thread_id"
+            printf '%s\\n' '{"method":"turn/completed"}'
+            ;;
+          *)
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+      System.put_env("SYMP_TEST_CODEX_LIFECYCLE_TRACE", trace_file)
+      System.put_env("SYMP_TEST_CODEX_THREAD_ID", "thread-primary")
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server"
+      )
+
+      issue = %Issue{
+        id: "issue-session-lifecycle",
+        identifier: "MT-LIFE",
+        title: "Session lifecycle",
+        description: "Validate session create, resume, and thread switch",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-LIFE",
+        labels: ["backend"]
+      }
+
+      test_pid = self()
+      on_message = fn message -> send(test_pid, {:app_server_message, message}) end
+
+      assert {:ok, session} = AppServer.start_session(workspace)
+      assert session.thread_id == "thread-primary"
+
+      assert {:ok, %{session_id: "thread-primary-thread-primary-turn-1", thread_id: "thread-primary"}} =
+               AppServer.run_turn(session, "First turn", issue, on_message: on_message)
+
+      assert {:ok, %{session_id: "thread-primary-thread-primary-turn-2", thread_id: "thread-primary"}} =
+               AppServer.run_turn(session, "Resume turn", issue, on_message: on_message)
+
+      AppServer.stop_session(session)
+
+      System.put_env("SYMP_TEST_CODEX_THREAD_ID", "thread-secondary")
+
+      assert {:ok, switched_session} = AppServer.start_session(workspace)
+      assert switched_session.thread_id == "thread-secondary"
+
+      assert {:ok, %{session_id: "thread-secondary-thread-secondary-turn-1", thread_id: "thread-secondary"}} =
+               AppServer.run_turn(switched_session, "Switched thread turn", issue, on_message: on_message)
+
+      AppServer.stop_session(switched_session)
+
+      assert_received {:app_server_message, %{event: :session_started, thread_id: "thread-primary", turn_id: "thread-primary-turn-1"}}
+      assert_received {:app_server_message, %{event: :session_started, thread_id: "thread-primary", turn_id: "thread-primary-turn-2"}}
+      assert_received {:app_server_message, %{event: :session_started, thread_id: "thread-secondary", turn_id: "thread-secondary-turn-1"}}
+
+      payloads =
+        trace_file
+        |> read_json_trace_payloads()
+
+      assert Enum.count(payloads, &(&1["method"] == "thread/start")) == 2
+
+      assert Enum.count(payloads, fn payload ->
+               payload["method"] == "turn/start" &&
+                 get_in(payload, ["params", "threadId"]) == "thread-primary"
+             end) == 2
+
+      assert Enum.any?(payloads, fn payload ->
+               payload["method"] == "turn/start" &&
+                 get_in(payload, ["params", "threadId"]) == "thread-secondary" &&
+                 get_in(payload, ["params", "input"]) == [%{"type" => "text", "text" => "Switched thread turn"}]
+             end)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "app server starts new sessions with switched model, mode, and approval settings" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-app-server-model-mode-switch-#{System.unique_integer([:positive])}"
+      )
+
+    previous_trace = System.get_env("SYMP_TEST_CODEX_MODE_TRACE")
+
+    on_exit(fn ->
+      restore_env("SYMP_TEST_CODEX_MODE_TRACE", previous_trace)
+    end)
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-MODE")
+      codex_binary = Path.join(test_root, "fake-codex")
+      trace_file = Path.join(test_root, "codex-mode.trace")
+
+      File.mkdir_p!(workspace)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      trace_file="${SYMP_TEST_CODEX_MODE_TRACE:-/tmp/codex-mode.trace}"
+      count=0
+      printf 'ARGV:%s\\n' "$*" >> "$trace_file"
+
+      while IFS= read -r line; do
+        count=$((count + 1))
+        printf 'JSON:%s\\n' "$line" >> "$trace_file"
+
+        case "$count" in
+          1)
+            printf '%s\\n' '{"id":1,"result":{}}'
+            ;;
+          2)
+            ;;
+          3)
+            printf '{"id":2,"result":{"thread":{"id":"thread-%s"}}}\\n' "$$"
+            ;;
+          4)
+            printf '{"id":3,"result":{"turn":{"id":"turn-%s"}}}\\n' "$$"
+            printf '%s\\n' '{"method":"turn/completed"}'
+            exit 0
+            ;;
+          *)
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+      System.put_env("SYMP_TEST_CODEX_MODE_TRACE", trace_file)
+
+      issue = %Issue{
+        id: "issue-mode-switch",
+        identifier: "MT-MODE",
+        title: "Mode switch",
+        description: "Validate config-driven mode and model changes",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-MODE",
+        labels: ["backend"]
+      }
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} --config 'model=\"gpt-5.1\"' --config model_reasoning_effort=low app-server",
+        codex_approval_policy: "on-request",
+        codex_thread_sandbox: "read-only"
+      )
+
+      assert {:ok, _result} = AppServer.run(workspace, "Run low effort model", issue)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} --config 'model=\"gpt-5.5\"' --config model_reasoning_effort=xhigh app-server",
+        codex_approval_policy: "never",
+        codex_thread_sandbox: "workspace-write"
+      )
+
+      assert {:ok, _result} = AppServer.run(workspace, "Run high effort model", issue)
+
+      lines = File.read!(trace_file) |> String.split("\n", trim: true)
+      argv_lines = Enum.filter(lines, &String.starts_with?(&1, "ARGV:"))
+      payloads = read_json_trace_payloads(trace_file)
+
+      assert length(argv_lines) == 2
+      assert Enum.at(argv_lines, 0) =~ ~s(model="gpt-5.1")
+      assert Enum.at(argv_lines, 0) =~ "model_reasoning_effort=low"
+      assert Enum.at(argv_lines, 1) =~ ~s(model="gpt-5.5")
+      assert Enum.at(argv_lines, 1) =~ "model_reasoning_effort=xhigh"
+
+      assert Enum.any?(payloads, fn payload ->
+               payload["method"] == "thread/start" &&
+                 get_in(payload, ["params", "approvalPolicy"]) == "on-request" &&
+                 get_in(payload, ["params", "sandbox"]) == "read-only"
+             end)
+
+      assert Enum.any?(payloads, fn payload ->
+               payload["method"] == "thread/start" &&
+                 get_in(payload, ["params", "approvalPolicy"]) == "never" &&
+                 get_in(payload, ["params", "sandbox"]) == "workspace-write"
+             end)
+
+      assert Enum.any?(payloads, fn payload ->
+               payload["method"] == "turn/start" &&
+                 get_in(payload, ["params", "approvalPolicy"]) == "never"
+             end)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "app server marks request-for-input events as a hard failure" do
     test_root =
       Path.join(
@@ -322,6 +562,78 @@ defmodule SymphonyElixir.AppServerTest do
                AppServer.run(workspace, "Needs MCP input", issue)
 
       assert payload["method"] == "mcpServer/elicitation/request"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "app server returns suspension responses when a turn is cancelled" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-app-server-turn-suspended-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-SUSPEND")
+      codex_binary = Path.join(test_root, "fake-codex")
+      File.mkdir_p!(workspace)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      count=0
+      while IFS= read -r _line; do
+        count=$((count + 1))
+
+        case "$count" in
+          1)
+            printf '%s\\n' '{"id":1,"result":{}}'
+            ;;
+          2)
+            ;;
+          3)
+            printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-suspend"}}}'
+            ;;
+          4)
+            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-suspend"}}}'
+            printf '%s\\n' '{"method":"turn/cancelled","params":{"reason":"suspended","message":"turn suspended by backend"}}'
+            ;;
+          *)
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server"
+      )
+
+      issue = %Issue{
+        id: "issue-suspended",
+        identifier: "MT-SUSPEND",
+        title: "Suspended turn",
+        description: "Ensure cancelled turns surface their suspension payload",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-SUSPEND",
+        labels: ["backend"]
+      }
+
+      test_pid = self()
+      on_message = fn message -> send(test_pid, {:app_server_message, message}) end
+
+      assert {:error, {:turn_cancelled, %{"reason" => "suspended", "message" => "turn suspended by backend"}}} =
+               AppServer.run(workspace, "Suspend turn", issue, on_message: on_message)
+
+      assert_received {:app_server_message,
+                       %{
+                         event: :turn_cancelled,
+                         details: %{"reason" => "suspended", "message" => "turn suspended by backend"}
+                       }}
     after
       File.rm_rf(test_root)
     end
@@ -1131,6 +1443,93 @@ defmodule SymphonyElixir.AppServerTest do
     end
   end
 
+  test "app server forwards built-in subagent notification flow through completion" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-app-server-subagent-flow-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-SUB")
+      codex_binary = Path.join(test_root, "fake-codex")
+      File.mkdir_p!(workspace)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      count=0
+      while IFS= read -r _line; do
+        count=$((count + 1))
+
+        case "$count" in
+          1)
+            printf '%s\\n' '{"id":1,"result":{}}'
+            ;;
+          2)
+            ;;
+          3)
+            printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-subagent"}}}'
+            ;;
+          4)
+            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-subagent"}}}'
+            printf '%s\\n' '{"method":"codex/event/subagent_started","params":{"name":"reviewer","task":"inspect route lifecycle coverage"}}'
+            printf '%s\\n' '{"method":"codex/event/subagent_message_delta","params":{"name":"reviewer","delta":"route contract checked"}}'
+            printf '%s\\n' '{"method":"codex/event/subagent_completed","params":{"name":"reviewer","status":"completed"}}'
+            printf '%s\\n' '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
+            exit 0
+            ;;
+          *)
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server"
+      )
+
+      issue = %Issue{
+        id: "issue-subagent",
+        identifier: "MT-SUB",
+        title: "Subagent flow",
+        description: "Ensure built-in subagent notifications do not stall the session",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-SUB",
+        labels: ["backend"]
+      }
+
+      test_pid = self()
+      on_message = fn message -> send(test_pid, {:app_server_message, message}) end
+
+      assert {:ok, %{session_id: "thread-subagent-turn-subagent"}} =
+               AppServer.run(workspace, "Run subagent flow", issue, on_message: on_message)
+
+      assert_received {:app_server_message,
+                       %{
+                         event: :notification,
+                         payload: %{
+                           "method" => "codex/event/subagent_started",
+                           "params" => %{"name" => "reviewer"}
+                         }
+                       }}
+
+      assert_received {:app_server_message,
+                       %{
+                         event: :notification,
+                         payload: %{"method" => "codex/event/subagent_completed"}
+                       }}
+
+      assert_received {:app_server_message, %{event: :turn_completed}}
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "app server buffers partial JSON lines until newline terminator" do
     test_root =
       Path.join(
@@ -1471,5 +1870,14 @@ defmodule SymphonyElixir.AppServerTest do
     after
       File.rm_rf(test_root)
     end
+  end
+
+  defp read_json_trace_payloads(trace_file) do
+    trace_file
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.filter(&String.starts_with?(&1, "JSON:"))
+    |> Enum.map(&String.trim_leading(&1, "JSON:"))
+    |> Enum.map(&Jason.decode!/1)
   end
 end
